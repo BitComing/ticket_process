@@ -7,7 +7,13 @@ from app.agents.follow_up import follow_up_node
 from app.agents.intake import intake_node
 from app.agents.ticket import ticket_node
 from app.agents.troubleshooting import troubleshooting_node
-from app.graph.routing import route_after_follow_up, route_after_intake, route_after_ticket, route_after_troubleshooting
+from app.graph.routing import (
+    route_after_clarification,
+    route_after_follow_up,
+    route_after_intake,
+    route_after_ticket,
+    route_after_troubleshooting,
+)
 from app.graph.state import TicketProcessState
 
 
@@ -43,7 +49,14 @@ def build_workflow(db: Session):
             "troubleshooting": "troubleshooting",
         },
     )
-    graph.add_edge("clarification", END)
+    graph.add_conditional_edges(
+        "clarification",
+        route_after_clarification,
+        {
+            "end": END,
+            "troubleshooting": "troubleshooting",
+        },
+    )
     graph.add_conditional_edges(
         "troubleshooting",
         route_after_troubleshooting,

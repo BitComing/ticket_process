@@ -9,6 +9,12 @@ def route_after_intake(state: TicketProcessState) -> str:
     return "troubleshooting"
 
 
+def route_after_clarification(state: TicketProcessState) -> str:
+    if state.get("missing_fields"):
+        return "end"
+    return "troubleshooting"
+
+
 def route_after_troubleshooting(state: TicketProcessState) -> str:
     if state.get("self_service_confirmed"):
         return "end"
