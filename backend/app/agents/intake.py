@@ -1,7 +1,9 @@
 import re
+from typing import Any
 
 from app.graph.state import TicketProcessState
 from app.schemas.incident import REQUIRED_FIELDS
+from app.services.deepseek_client import DeepSeekClient
 
 DEVICE_KEYWORDS = {
     "printer": ["打印机", "打印", "卡纸"],
@@ -16,7 +18,12 @@ ISSUE_KEYWORDS = {
     "card_no_response": ["刷卡没反应", "没反应", "无反应"],
     "network_failure": ["无法联网", "联网", "网络", "wifi", "无线"],
     "power_failure": ["打不开", "无法开机", "没电"],
+    "physical_damage": ["摔坏", "破裂", "损坏", "坏了"],
 }
+
+VALID_DEVICE_TYPES = {"printer", "projector", "access_control", "scanner", "unknown"}
+VALID_PRIORITIES = {"low", "medium", "high", "critical"}
+VALID_ISSUE_CATEGORIES = {*ISSUE_KEYWORDS.keys(), "unknown"}
 
 
 def _detect_device_type(text: str) -> str:
@@ -38,6 +45,8 @@ def _detect_priority(text: str) -> str:
         return "critical"
     if any(word in text for word in ["急", "马上", "多人", "部门"]):
         return "high"
+    if any(word in text for word in ["不急", "低优先级", "有空"]):
+        return "low"
     return "medium"
 
 
@@ -80,9 +89,61 @@ def _missing_fields(state: TicketProcessState) -> list[str]:
     return [field for field in REQUIRED_FIELDS if not state.get(field) or state.get(field) == "unknown"]
 
 
-def intake_node(state: TicketProcessState) -> TicketProcessState:
-    text = state.get("latest_user_message", "")
-    state.setdefault("messages", [])
+def _usable(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip() not in {"", "unknown"}
+    if isinstance(value, list):
+        return bool(value)
+    return True
+
+
+def _set_if_missing(state: TicketProcessState, key: str, value: Any) -> None:
+    if _usable(value) and not _usable(state.get(key)):
+        state[key] = value
+
+
+def _apply_deepseek_result(state: TicketProcessState, result: dict[str, Any]) -> None:
+    intent = result.get("intent")
+    if state.get("intent") == "device_incident":
+        state["intent"] = "device_incident"
+    elif intent in {"device_incident", "general"}:
+        state["intent"] = intent
+
+    device_type = result.get("device_type")
+    if device_type in VALID_DEVICE_TYPES:
+        _set_if_missing(state, "device_type", device_type)
+
+    issue_category = result.get("issue_category")
+    if issue_category in VALID_ISSUE_CATEGORIES:
+        _set_if_missing(state, "issue_category", issue_category)
+
+    priority = result.get("priority")
+    if priority in VALID_PRIORITIES:
+        _set_if_missing(state, "priority", priority)
+
+    urgency = result.get("urgency")
+    if urgency in VALID_PRIORITIES:
+        _set_if_missing(state, "urgency", urgency)
+
+    extracted_fields = result.get("extracted_fields") or {}
+    if not isinstance(extracted_fields, dict):
+        return
+
+    for key in [
+        "reporter_name",
+        "contact",
+        "device_id",
+        "location",
+        "issue_description",
+        "impact_scope",
+        "occurred_at",
+    ]:
+        _set_if_missing(state, key, extracted_fields.get(key))
+
+
+def _apply_rule_result(state: TicketProcessState, text: str) -> None:
     if any(keyword in text for keywords in DEVICE_KEYWORDS.values() for keyword in keywords):
         state["intent"] = "device_incident"
     elif state.get("intent") == "device_incident":
@@ -90,18 +151,11 @@ def intake_node(state: TicketProcessState) -> TicketProcessState:
     else:
         state["intent"] = "general"
 
-    if state["intent"] != "device_incident":
-        state["reply"] = "当前 demo 聚焦设备报障场景。请描述需要报修的设备、位置和故障现象。"
-        state["next_action"] = "general_response"
-        return state
-
-    device_type = _detect_device_type(text)
-    issue_category = _detect_issue_category(text)
-    state["device_type"] = state.get("device_type") if state.get("device_type") not in {None, "unknown"} else device_type
-    state["issue_category"] = state.get("issue_category") if state.get("issue_category") not in {None, "unknown"} else issue_category
-    state["priority"] = state.get("priority") or _detect_priority(text)
-    state["urgency"] = state.get("urgency") or state["priority"]
-    state["issue_description"] = state.get("issue_description") or text
+    _set_if_missing(state, "device_type", _detect_device_type(text))
+    _set_if_missing(state, "issue_category", _detect_issue_category(text))
+    _set_if_missing(state, "priority", _detect_priority(text))
+    _set_if_missing(state, "urgency", state.get("priority"))
+    _set_if_missing(state, "issue_description", text)
 
     for key, extractor in {
         "contact": _extract_contact,
@@ -109,9 +163,23 @@ def intake_node(state: TicketProcessState) -> TicketProcessState:
         "device_id": _extract_device_id,
         "location": _extract_location,
     }.items():
-        value = extractor(text)
-        if value:
-            state[key] = value
+        _set_if_missing(state, key, extractor(text))
+
+
+def intake_node(state: TicketProcessState) -> TicketProcessState:
+    text = state.get("latest_user_message", "")
+    state.setdefault("messages", [])
+
+    deepseek_result = DeepSeekClient().analyze_incident(text, state)
+    if deepseek_result:
+        _apply_deepseek_result(state, deepseek_result)
+
+    _apply_rule_result(state, text)
+
+    if state["intent"] != "device_incident":
+        state["reply"] = "当前 demo 聚焦设备报障场景。请描述需要报修的设备、位置和故障现象。"
+        state["next_action"] = "general_response"
+        return state
 
     state["missing_fields"] = _missing_fields(state)
     state["intake_complete"] = not bool(state["missing_fields"])
