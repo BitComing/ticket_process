@@ -1,5 +1,7 @@
 from sqlalchemy.orm import Session
 
+from langgraph.graph import END, START, StateGraph
+
 from app.agents.clarification import clarification_node
 from app.agents.follow_up import follow_up_node
 from app.agents.intake import intake_node
@@ -9,29 +11,68 @@ from app.graph.routing import route_after_follow_up, route_after_intake, route_a
 from app.graph.state import TicketProcessState
 
 
-def run_workflow(state: TicketProcessState, db: Session) -> TicketProcessState:
+def _route_from_start(state: TicketProcessState) -> str:
     if state.get("ticket_id"):
-        state = follow_up_node(state, db)
-        route_after_follow_up(state)
-        return state
+        return "follow_up"
+    return "intake"
 
-    state = intake_node(state)
-    route = route_after_intake(state)
-    if route == "general_response":
-        return state
-    if route == "clarification":
-        return clarification_node(state)
 
-    state = troubleshooting_node(state, db)
-    route = route_after_troubleshooting(state)
-    if route == "end":
-        return state
-    if route == "ticket":
-        state = ticket_node(state, db)
-        route_after_ticket(state)
-        return follow_up_node(state, db)
-    if route == "follow_up":
-        state = follow_up_node(state, db)
-        route_after_follow_up(state)
-        return state
-    return state
+def build_workflow(db: Session):
+    graph = StateGraph(TicketProcessState)
+
+    graph.add_node("intake", intake_node)
+    graph.add_node("clarification", clarification_node)
+    graph.add_node("troubleshooting", lambda state: troubleshooting_node(state, db))
+    graph.add_node("ticket", lambda state: ticket_node(state, db))
+    graph.add_node("follow_up", lambda state: follow_up_node(state, db))
+
+    graph.add_conditional_edges(
+        START,
+        _route_from_start,
+        {
+            "intake": "intake",
+            "follow_up": "follow_up",
+        },
+    )
+    graph.add_conditional_edges(
+        "intake",
+        route_after_intake,
+        {
+            "general_response": END,
+            "clarification": "clarification",
+            "troubleshooting": "troubleshooting",
+        },
+    )
+    graph.add_edge("clarification", END)
+    graph.add_conditional_edges(
+        "troubleshooting",
+        route_after_troubleshooting,
+        {
+            "end": END,
+            "ticket": "ticket",
+            "follow_up": "follow_up",
+        },
+    )
+    graph.add_conditional_edges(
+        "ticket",
+        route_after_ticket,
+        {
+            "follow_up": "follow_up",
+        },
+    )
+    graph.add_conditional_edges(
+        "follow_up",
+        route_after_follow_up,
+        {
+            "end": END,
+            "ticket": "ticket",
+            "follow_up": END,
+        },
+    )
+
+    return graph.compile()
+
+
+def run_workflow(state: TicketProcessState, db: Session) -> TicketProcessState:
+    graph = build_workflow(db)
+    return graph.invoke(state)
