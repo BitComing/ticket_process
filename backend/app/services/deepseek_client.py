@@ -89,6 +89,28 @@ CLARIFICATION_SYSTEM_PROMPT = """
 }
 """.strip()
 
+TROUBLESHOOTING_SYSTEM_PROMPT = """
+你是设备报障客服系统的 Troubleshooting Agent。请只输出 JSON，不要输出解释。
+
+任务：
+1. 基于 current_state、knowledge_base_match、latest_user_message 判断当前是否适合提供自助排障。
+2. 如果用户是在反馈自助排障结果，请判断结果是 resolved、unresolved 还是 unknown。
+3. 如果适合自助排障，生成简洁明确的中文回复，指导用户继续尝试并反馈结果。
+4. 如果不适合自助排障，明确建议转人工工单。
+
+字段约束：
+- resolution_status: resolved、unresolved、unknown
+- recommended_action: self_service、create_ticket
+- reply: 直接给用户的中文回复文本
+
+输出格式：
+{
+  "resolution_status": "unknown",
+  "recommended_action": "self_service",
+  "reply": "我先给您一组自助排障步骤：..."
+}
+""".strip()
+
 
 class DeepSeekClient:
     def __init__(self) -> None:
@@ -151,6 +173,21 @@ class DeepSeekClient:
             {
                 "current_state": {key: state.get(key) for key in CURRENT_STATE_FIELDS},
                 "missing_fields": missing_fields,
+                "latest_user_message": message,
+            },
+        )
+
+    def analyze_troubleshooting(
+        self,
+        message: str,
+        state: TicketProcessState,
+        knowledge_base_match: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        return self._request_json(
+            TROUBLESHOOTING_SYSTEM_PROMPT,
+            {
+                "current_state": {key: state.get(key) for key in CURRENT_STATE_FIELDS},
+                "knowledge_base_match": knowledge_base_match,
                 "latest_user_message": message,
             },
         )
